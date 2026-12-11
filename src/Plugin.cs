@@ -24,6 +24,7 @@ namespace RDA
 
         internal static Plugin? Instance { get; private set; }
 
+        private static readonly System.Action<string> PerformanceLog = Log.Info;
         private Harmony? _harmony;
         private RadarGui? _gui;
         private ContactProvider? _contacts;
@@ -142,6 +143,9 @@ namespace RDA
 
         private void Update()
         {
+            PerformanceStats.Tick(RDA.Config.PerformanceDiagnostics.Value, Time.unscaledTime,
+                RDA.Config.PerformanceLogIntervalSec.Value, Time.unscaledDeltaTime,
+                _contacts?.InMission == true ? "mission" : "menu", PerformanceLog);
             try
             {
                 if (RDA.Config.ToggleHotkey.Value.IsDown())
@@ -335,6 +339,7 @@ namespace RDA
 
         private void OnGUI()
         {
+            long drawStarted = PerformanceStats.Begin();
             int previousDepth = GUI.depth;
             try
             {
@@ -392,11 +397,13 @@ namespace RDA
             finally
             {
                 GUI.depth = previousDepth;
+                PerformanceStats.End(PerfPhase.Drawing, drawStarted);
             }
         }
 
         private void OnDestroy()
         {
+            HarmonyHooks.ReleaseLocalFeed();
             if (_harmony != null)
             {
                 _harmony.UnpatchSelf();

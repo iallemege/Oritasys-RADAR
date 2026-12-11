@@ -6,22 +6,6 @@ namespace RDA
 {
     internal sealed class ContactProvider
     {
-        private static readonly string[] PlayerFlags =
-        {
-            "isPlayer", "IsPlayer", "isLocalPlayer", "IsLocalPlayer", "localPlayer", "playerControlled",
-            "isLocal", "controlledByPlayer"
-        };
-
-        private static readonly string[] AircraftMembers =
-        {
-            "aircraft", "Aircraft", "playerAircraft", "localAircraft", "currentAircraft"
-        };
-
-        private static readonly string[] RadarMembers =
-        {
-            "radar", "Radar", "targetDetector", "TargetDetector", "detector", "airRadar"
-        };
-
         private static readonly string[] ConeMembers =
         {
             "cone", "radarCone", "coneAngle", "horizontalFov", "fov", "FOV", "azimuthLimit", "halfAngle"
@@ -37,8 +21,14 @@ namespace RDA
         private readonly List<RadarContact> _contacts = new List<RadarContact>(64);
         private readonly List<RadarContact> _scratch = new List<RadarContact>(64);
         private readonly object _extraGate = new object();
-        private readonly List<RadarContact> _extra = new List<RadarContact>(16);
+        private readonly DetectionBatch _extra = new DetectionBatch();
+        private readonly List<object> _detectedBatch = new List<object>(64);
+        private readonly HashSet<int> _refreshIds = new HashSet<int>();
 
+        private NativeRadarAccess? _nativeRadar;
+        private bool _nativeRadarFailed;
+        private object? _tacScreenOwner;
+        private float _nextTacScreenResolve;
         private object? _player;
         private object? _radar;
         private object? _tacScreen;
@@ -94,6 +84,7 @@ namespace RDA
         internal float HardwareHalfFovDeg { get; private set; } = 60f;
         internal float HardwareRangeMeters { get; private set; } = 80000f;
         internal bool RadarPowered { get; private set; }
+        internal NativeRadarState RadarState { get; private set; } = NativeRadarState.Unavailable;
         internal bool InMission { get; private set; }
 
         /// <summary>True when local player is seated in a flyable aircraft (not eject/dead/spectate).</summary>
@@ -139,19 +130,25 @@ namespace RDA
 
         internal void IngestDetected(object? raw)
         {
-            if (raw == null || GameReflect.IsClutterUnit(raw))
+            if (raw == null || !InMission) return;
+            long started = PerformanceStats.Begin();
+            try
             {
-                return;
-            }
-
-            lock (_extraGate)
-            {
-                RadarContact contact = BuildContact(raw, "harmony");
-                if (contact.RangeMeters > 1f)
+                lock (_extraGate)
                 {
-                    _extra.Add(contact);
+                    EnqueueResult result = _extra.Add(raw);
+                    PerformanceStats.Count(result == EnqueueResult.Added ? PerfCount.QueuedDetections :
+                        result == EnqueueResult.Duplicate ? PerfCount.DuplicateQueued : PerfCount.QueueOverflow);
                 }
             }
+            finally { PerformanceStats.End(PerfPhase.Ingestion, started); }
+        }
+
+        private void ClearPendingDetections()
+        {
+            lock (_extraGate) _extra.Clear();
+            _detectedBatch.Clear();
+            _refreshIds.Clear();
         }
 
         internal void Tick()
@@ -165,6 +162,13 @@ namespace RDA
                 return;
             }
 
+            long started = PerformanceStats.Begin();
+            try { RefreshContacts(interval); }
+            finally { PerformanceStats.End(PerfPhase.ContactRefresh, started); }
+        }
+
+        private void RefreshContacts(float interval)
+        {
             float now = Time.unscaledTime;
             _heavyDt = _lastHeavyTime > 0f ? Mathf.Max(interval * 0.5f, now - _lastHeavyTime) : interval;
             _lastHeavyTime = now;
@@ -202,6 +206,9 @@ namespace RDA
             _lastBoardedAircraft = _player;
             InMission = true;
             InAircraft = true;
+            if (_rwr != null) _rwr.PlayerAircraft = _player;
+            HarmonyHooks.SyncLocalAircraft(_player);
+            _refreshIds.Clear();
             RefreshProfileIfOwnshipChanged();
             OwnshipPosition = GameReflect.WorldPosition(_player);
             OwnshipHeadingDeg = GameReflect.HeadingDeg(_player);
@@ -227,8 +234,13 @@ namespace RDA
 
             OwnshipVelocity = WeaponReflect.ReadVelocity(_player);
 
+            ResolveRadar();
+            ResolveTacScreen();
+            ReadHardwareEnvelope();
+
             if (!EngineRunning)
             {
+                ClearPendingDetections();
                 // Hold last contact frame; ownship already refreshed.
                 _status = "ENG OFF";
                 UpdateTerrainScan();
@@ -239,15 +251,13 @@ namespace RDA
             }
 
             _contacts.Clear();
-            ResolveRadar();
-            ResolveTacScreen();
-            ReadHardwareEnvelope();
             UpdateTerrainScan();
 
             _networkHq = DatalinkBridge.ResolveNetworkHq(_player);
 
             if (_modes.Mode == RadarMode.Standby)
             {
+                ClearPendingDetections();
                 _status = "STBY";
                 if (RDA.Config.UseVanillaDatalink.Value && RDA.Config.DatalinkInStandby.Value)
                 {
@@ -269,7 +279,6 @@ namespace RDA
             }
 
             CollectTracks();
-            DrainHarmonyExtras();
             ApplyDisplayRangeFilters(_contacts);
             ApplyModeFilters();
             IngestAndMergeDatalink(markCone: true);
@@ -686,11 +695,15 @@ namespace RDA
         private void HandleLeftAircraft(string reason)
         {
             bool was = _wasInAircraft || InAircraft;
+            HarmonyHooks.SyncLocalAircraft(null);
+            ClearPendingDetections();
             InMission = false;
             InAircraft = false;
             EngineRunning = true;
             _engineOffAccum = 0f;
             _radar = null;
+            RadarState = NativeRadarState.Unavailable;
+            RadarPowered = false;
             _tacScreen = null;
             _networkHq = null;
             _datalinkCount = 0;
@@ -723,6 +736,7 @@ namespace RDA
         /// <summary>Clean radar state when boarding / re-entering aircraft (no stale lock/TRK).</summary>
         private void ReinitRadarOnBoard()
         {
+            ClearPendingDetections();
             _modes.ClearVanillaLock(restoreMode: false);
             _modes.ClearLock();
             _modes.SoftTrkFromVanilla = false;
@@ -929,110 +943,52 @@ namespace RDA
 
         private object? TryLocalAircraft()
         {
-            object? fromManager = InvokeStatic(GameReflect.GameManager, "GetLocalAircraft", "get_LocalAircraft", "LocalAircraft");
-            if (fromManager != null)
+            if (_nativeRadarFailed) return null;
+            try
             {
-                NotePlayer("GameManager.GetLocalAircraft");
-                return fromManager;
+                if (_nativeRadar == null)
+                    _nativeRadar = new NativeRadarAccess(
+                        GameReflect.GameManager ?? throw new MissingMemberException("GameManager"),
+                        GameReflect.Aircraft ?? throw new MissingMemberException("Aircraft"),
+                        GameReflect.Radar ?? throw new MissingMemberException("Radar"),
+                        GameReflect.TargetDetector ?? throw new MissingMemberException("TargetDetector"));
+                object? aircraft = _nativeRadar.GetLocalAircraft();
+                if (aircraft is UnityEngine.Object obj && obj == null) return null;
+                if (aircraft != null) NotePlayer("GameManager.GetLocalAircraft(out Aircraft)");
+                return aircraft;
             }
-
-            object? singleton = ReadSingleton(GameReflect.SceneSingleton);
-            object? fromSingleton = GameReflect.FindMember(singleton?.GetType(), AircraftMembers)?.Get(singleton);
-            if (fromSingleton != null)
+            catch (Exception ex)
             {
-                NotePlayer("SceneSingleton.aircraft");
-                return fromSingleton;
-            }
-
-            foreach (Type? hudType in new[] { GameReflect.CombatHud, GameReflect.FlightHud })
-            {
-                if (hudType == null)
-                {
-                    continue;
-                }
-
-                foreach (UnityEngine.Object instance in GameReflect.FindAll(hudType))
-                {
-                    object? aircraft = GameReflect.FindMember(instance.GetType(), AircraftMembers)?.Get(instance);
-                    if (aircraft != null)
-                    {
-                        NotePlayer(hudType.Name + ".aircraft");
-                        return aircraft;
-                    }
-                }
-            }
-
-            if (GameReflect.Aircraft == null)
-            {
+                _nativeRadarFailed = true;
+                Log.Warn("Native local-aircraft resolution unavailable: " + ex.Message);
                 return null;
             }
-
-            foreach (UnityEngine.Object instance in GameReflect.FindAll(GameReflect.Aircraft))
-            {
-                if (instance == null)
-                {
-                    continue;
-                }
-
-                if (GameReflect.ReadBool(instance, false, PlayerFlags))
-                {
-                    NotePlayer("Aircraft player flag");
-                    return instance;
-                }
-            }
-
-            return null;
         }
 
         private void ResolveRadar()
         {
-            Component? playerComp = GameReflect.AsComponent(_player);
-            _radar = null;
-            if (playerComp != null)
-            {
-                if (GameReflect.Radar != null)
-                {
-                    _radar = playerComp.GetComponentInChildren(GameReflect.Radar, true);
-                }
-
-                if (_radar == null && GameReflect.TargetDetector != null)
-                {
-                    _radar = playerComp.GetComponentInChildren(GameReflect.TargetDetector, true);
-                }
-            }
-
-            if (_radar == null)
-            {
-                _radar = GameReflect.FindMember(_player?.GetType(), RadarMembers)?.Get(_player);
-            }
-
-            if (_radar != null && !_loggedPlayerPath)
-            {
-                Log.Debug("Radar instance " + _radar.GetType().FullName);
-            }
+            _radar = _player == null ? null : _nativeRadar?.GetSelectedRadar(_player);
+            if (_radar is UnityEngine.Object obj && obj == null) _radar = null;
         }
 
         private void ResolveTacScreen()
         {
-            _tacScreen = null;
-            if (GameReflect.TacScreen == null)
+            if (!ReferenceEquals(_tacScreenOwner, _player))
             {
+                _tacScreenOwner = _player;
+                _tacScreen = null;
+                _nextTacScreenResolve = 0;
+            }
+            if (_tacScreen is Component current && current != null) return;
+            if (_player == null || Time.unscaledTime < _nextTacScreenResolve) return;
+            _nextTacScreenResolve = Time.unscaledTime + 2f;
+            Type? cockpitType = GameReflect.FindType("Cockpit");
+            if (cockpitType == null) return;
+            foreach (UnityEngine.Object cockpit in GameReflect.FindAll(cockpitType))
+            {
+                if (!ReferenceEquals(GameReflect.FindMember(cockpitType, "aircraft")?.Get(cockpit), _player)) continue;
+                _tacScreen = GameReflect.FindMember(cockpitType, "tacScreen")?.Get(cockpit);
                 return;
-            }
-
-            Component? playerComp = GameReflect.AsComponent(_player);
-            if (playerComp != null)
-            {
-                _tacScreen = playerComp.GetComponentInChildren(GameReflect.TacScreen, true);
-            }
-
-            if (_tacScreen == null)
-            {
-                foreach (UnityEngine.Object instance in GameReflect.FindAll(GameReflect.TacScreen))
-                {
-                    _tacScreen = instance;
-                    break;
-                }
             }
         }
 
@@ -1040,9 +996,10 @@ namespace RDA
         {
             HardwareHalfFovDeg = 60f;
             HardwareRangeMeters = 80000f;
-            RadarPowered = _modes.Mode != RadarMode.Standby;
+            RadarState = _nativeRadar?.ReadState(_radar) ?? NativeRadarState.Unknown;
+            RadarPowered = RadarState == NativeRadarState.On;
 
-            object? source = _radar ?? _tacScreen;
+            object? source = _radar;
             if (source == null)
             {
                 return;
@@ -1065,76 +1022,44 @@ namespace RDA
                 HardwareRangeMeters = range > 1000f ? range : range * 1000f;
             }
 
-            RadarPowered = GameReflect.ReadBool(source, true, "radarOn", "RadarOn", "enabled", "isOn", "powered");
+
         }
 
         private void CollectTracks()
         {
             _scratch.Clear();
-
-            TryList(GameReflect.FindMember(_radar?.GetType(), "tracks", "Tracks", "trackedTargets", "targets", "contacts", "detections"));
-            TryList(GameReflect.FindMember(_tacScreen?.GetType(), "tracks", "Tracks", "targets", "contacts"));
-            if (_radar != null)
+            // This native list is populated by DetectTarget, not by visibility queries. It
+            // keeps contacts between native scans without inventing undetected scene units.
+            if (HarmonyHooks.IsLocalRadar(_radar))
             {
-                foreach (MemberHandle handle in GameReflect.FindEnumerableMembers(_radar.GetType()))
-                {
-                    TryList(handle);
-                }
+                object? detected = GameReflect.FindMember(GameReflect.TargetDetector, "detectedTargets")?.Get(_radar);
+                AddEnumerated(detected, "local-radar");
             }
-
-            object? singleton = ReadSingleton(GameReflect.SceneSingleton) ?? ReadSingleton(GameReflect.CombatHud);
-            object? list = GameReflect.FindMember(singleton?.GetType(), "GetTargetList", "targetList", "TargetList", "targets")?.Get(singleton);
-            AddEnumerated(list, "GetTargetList");
-
-            if (_scratch.Count == 0 && Config.FallbackSceneScan.Value)
-            {
-                FallbackSceneUnits();
-            }
+            lock (_extraGate) _extra.DrainTo(_detectedBatch);
+            foreach (object raw in _detectedBatch) AddConfirmedContact(raw, "local-radar-event");
+            _detectedBatch.Clear();
 
             if (!_loggedTrackSource && _scratch.Count > 0)
             {
                 _loggedTrackSource = true;
-                Log.Info("First contact batch: " + _scratch.Count);
+                Log.Info("First confirmed local radar contact batch: " + _scratch.Count);
             }
-
-            foreach (RadarContact contact in _scratch)
-            {
-                _contacts.Add(contact);
-            }
+            _contacts.AddRange(_scratch);
         }
 
-        private void TryList(MemberHandle? handle)
+        private void AddConfirmedContact(object unit, string source)
         {
-            if (handle == null)
+            if (unit is UnityEngine.Object obj && obj == null) return;
+            if (!_refreshIds.Add(GameReflect.IdOf(unit)))
             {
+                PerformanceStats.Count(PerfCount.DuplicateRefresh);
                 return;
             }
-
-            object? owner = OwnerFor(handle.Value);
-            AddEnumerated(handle.Value.Get(owner), handle.Value.Member.DeclaringType?.Name + "." + handle.Value.Member.Name);
+            if (IsLocalPlayerUnit(unit) || GameReflect.IsClutterUnit(unit)) return;
+            RadarContact contact = BuildContact(unit, source);
+            PerformanceStats.Count(PerfCount.ContactsBuilt);
+            if (contact.RangeMeters > 1f) _scratch.Add(contact);
         }
-
-        private object? OwnerFor(MemberHandle handle)
-        {
-            Type? declaring = handle.Member.DeclaringType;
-            if (declaring == null)
-            {
-                return _radar;
-            }
-
-            if (_radar != null && declaring.IsInstanceOfType(_radar))
-            {
-                return _radar;
-            }
-
-            if (_tacScreen != null && declaring.IsInstanceOfType(_tacScreen))
-            {
-                return _tacScreen;
-            }
-
-            return _radar ?? _tacScreen ?? _player;
-        }
-
 
         private bool IsLocalPlayerUnit(object? unit)
         {
@@ -1262,71 +1187,7 @@ namespace RDA
 
         private void AddEnumerated(object? raw, string source)
         {
-            foreach (object item in GameReflect.Enumerate(raw))
-            {
-                object? unit = UnwrapUnit(item);
-                if (unit == null || IsLocalPlayerUnit(unit) || GameReflect.IsClutterUnit(unit))
-                {
-                    continue;
-                }
-
-                _scratch.Add(BuildContact(unit, source));
-            }
-        }
-
-        private void FallbackSceneUnits()
-        {
-            Type? probe = GameReflect.Unit ?? GameReflect.Aircraft;
-            if (probe == null)
-            {
-                return;
-            }
-
-            float maxMeters = Mathf.Max(1000f, _modes.DisplayRangeKm() * 1000f);
-            foreach (UnityEngine.Object instance in GameReflect.FindAll(probe))
-            {
-                if (instance == null || IsLocalPlayerUnit(instance) || GameReflect.IsClutterUnit(instance))
-                {
-                    continue;
-                }
-
-                if (instance is Behaviour behaviour && !behaviour.isActiveAndEnabled)
-                {
-                    continue;
-                }
-
-                RadarContact contact = BuildContact(instance, "scene-fallback");
-                if (contact.RangeMeters > 5f && contact.RangeMeters <= maxMeters * 1.15f)
-                {
-                    _scratch.Add(contact);
-                }
-            }
-        }
-
-        private void DrainHarmonyExtras()
-        {
-            lock (_extraGate)
-            {
-                foreach (RadarContact extra in _extra)
-                {
-                    bool exists = false;
-                    for (int i = 0; i < _contacts.Count; i++)
-                    {
-                        if (_contacts[i].Id == extra.Id)
-                        {
-                            exists = true;
-                            break;
-                        }
-                    }
-
-                    if (!exists)
-                    {
-                        _contacts.Add(extra);
-                    }
-                }
-
-                _extra.Clear();
-            }
+            foreach (object unit in GameReflect.Enumerate(raw)) AddConfirmedContact(unit, source);
         }
 
         private void ApplyModeFilters()
@@ -2454,27 +2315,6 @@ namespace RDA
             };
         }
 
-        private object? UnwrapUnit(object item)
-        {
-            if (GameReflect.Unit != null && GameReflect.Unit.IsInstanceOfType(item))
-            {
-                return item;
-            }
-
-            if (GameReflect.Aircraft != null && GameReflect.Aircraft.IsInstanceOfType(item))
-            {
-                return item;
-            }
-
-            if (item is Component)
-            {
-                return item;
-            }
-
-            object? inner = GameReflect.FindMember(item.GetType(), "unit", "Unit", "target", "Target", "aircraft", "contact")?.Get(item);
-            return inner ?? item;
-        }
-
         private void NotePlayer(string path)
         {
             if (_loggedPlayerPath)
@@ -2484,54 +2324,6 @@ namespace RDA
 
             _loggedPlayerPath = true;
             Log.Info("Ownship via " + path + " (" + _player?.GetType().FullName + ")");
-        }
-
-        private static object? ReadSingleton(Type? type)
-        {
-            if (type == null)
-            {
-                return null;
-            }
-
-            object? value = GameReflect.FindMember(type, "i", "I", "instance", "Instance", "singleton")?.Get(null);
-            if (value != null)
-            {
-                return value;
-            }
-
-            foreach (UnityEngine.Object instance in GameReflect.FindAll(type))
-            {
-                return instance;
-            }
-
-            return null;
-        }
-
-        private static object? InvokeStatic(Type? type, params string[] names)
-        {
-            if (type == null)
-            {
-                return null;
-            }
-
-            foreach (string name in names)
-            {
-                try
-                {
-                    MemberHandle? member = GameReflect.FindMember(type, name);
-                    object? value = member?.Get(null);
-                    if (value != null)
-                    {
-                        return value;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log.Debug("static " + type.Name + "." + name + " " + ex.Message);
-                }
-            }
-
-            return null;
         }
 
         private static float FirstFinite(params float[] values)

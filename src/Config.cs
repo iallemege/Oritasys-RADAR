@@ -34,7 +34,8 @@ namespace RDA
         internal static ConfigEntry<bool> DrawScanlines = null!;
         internal static ConfigEntry<bool> PerfMode = null!;
         internal static ConfigEntry<bool> VerboseLogging = null!;
-        internal static ConfigEntry<bool> FallbackSceneScan = null!;
+        internal static ConfigEntry<bool> PerformanceDiagnostics = null!;
+        internal static ConfigEntry<float> PerformanceLogIntervalSec = null!;
         internal static ConfigEntry<bool> ElevAuto = null!;
         internal static ConfigEntry<bool> DisableVanillaRadar = null!;
         internal static ConfigEntry<bool> UseCapacityFallback = null!;
@@ -214,7 +215,10 @@ namespace RDA
                 "Suppress only the SlowChecks null-target self-destruct while ownship radar still has a usable lock. Does not disable impact/proximity/timer/sea/ground/miss-kinematic detonation.");
 
             VerboseLogging = file.Bind("Debug", "VerboseLogging", false, "Log discovered game members and reflection probes.");
-            FallbackSceneScan = file.Bind("Debug", "FallbackSceneScan", true, "If private radar track lists are empty, geometrically scan nearby Units inside the cone. Display-only.");
+            PerformanceDiagnostics = file.Bind("Debug", "PerformanceDiagnostics", false,
+                "Aggregate RDA callback, ingestion, refresh and drawing timings; one bounded log line per interval. No per-contact logs.");
+            PerformanceLogIntervalSec = file.Bind("Debug", "PerformanceLogIntervalSec", 10f,
+                new ConfigDescription("Performance summary interval in seconds.", new AcceptableValueRange<float>(5f, 60f)));
         }
 
         internal static bool IsForceOrAlwaysGate()
