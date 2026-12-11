@@ -23,6 +23,10 @@
     <Deterministic>true</Deterministic>
   </PropertyGroup>
 
+  <ItemGroup>
+    <Compile Remove="tests/**/*.cs" />
+  </ItemGroup>
+
   <PropertyGroup>
     <GameManaged Condition="Exists('$(NuclearOptionDir)\NuclearOption_Data\Managed\UnityEngine.CoreModule.dll')">$(NuclearOptionDir)\NuclearOption_Data\Managed</GameManaged>
     <GameManaged Condition="'$(GameManaged)' == '' AND Exists('$(NuclearOptionDir)\Nuclear Option_Data\Managed\UnityEngine.CoreModule.dll')">$(NuclearOptionDir)\Nuclear Option_Data\Managed</GameManaged>

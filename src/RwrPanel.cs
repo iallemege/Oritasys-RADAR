@@ -59,6 +59,13 @@ namespace RDA
             _threats.Clear();
         }
 
+        // Called only by the local aircraft's actual onRadarWarning event. No query,
+        // subscription accessor, or arbitrary unit argument can manufacture a warning.
+        internal void IngestRadarWarning(object payload)
+        {
+            TryAbsorbRadarWarningPayload(payload, null);
+        }
+
         internal void Ingest(object? instance, object[]? args)
         {
             lock (_gate)
