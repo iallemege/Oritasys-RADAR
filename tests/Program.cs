@@ -99,6 +99,26 @@ internal static class Program
         PerformanceStats.Tick(false, 21, 10, .01, "test", lines.Add);
         PerformanceStats.Tick(false, 99, 10, .01, "test", lines.Add);
         Check(lines.Count == 2 && PerformanceStats.Begin() == 0, "Disabling diagnostics stops logging and timing");
+        var native = new NativeRadarAccess(typeof(FakeManager), typeof(FakeAircraft), typeof(FakeRadar), typeof(FakeDetector));
+        FakeManager.Current = a;
+        Check(ReferenceEquals(native.GetLocalAircraft(), a), "Resolve native out-parameter aircraft, not prefabs");
+        a.radar = local;
+        Check(ReferenceEquals(native.GetSelectedRadar(a), local), "Use aircraft selected radar");
+        local.activated = true;
+        local.enabled = false;
+        Check(native.ReadState(local) == NativeRadarState.On, "Radar activated despite disabled Unity behaviour");
+        local.activated = false;
+        local.enabled = true;
+        Check(native.ReadState(local) == NativeRadarState.Off, "Radar disarmed despite enabled Unity behaviour");
+        a.radar = foreign;
+        Check(ReferenceEquals(native.GetSelectedRadar(a), foreign), "Follow native radar replacement");
+        local.damaged = true;
+        Check(native.ReadState(local) == NativeRadarState.Damaged, "Damaged radar is distinct from switch off");
+        a.radar = new FakeDetector(a);
+        Check(native.GetSelectedRadar(a) == null && native.ReadState(null) == NativeRadarState.Unavailable,
+            "Optical detector is not reported as radar");
+        FakeManager.Current = null;
+        Check(native.GetLocalAircraft() == null, "Leaving aircraft does not retain an out-parameter reference");
         Console.WriteLine($"PASS: {_checks} regression checks (including 10,000 repeated callbacks).");
     }
 }
@@ -106,12 +126,17 @@ internal static class Program
 internal class FakeDetector
 {
     protected object attachedUnit;
+    public bool activated;
+    public bool enabled;
+    public bool damaged;
+    public bool IsOperational() => !damaged;
     public FakeDetector(object owner) { attachedUnit = owner; }
 }
 internal sealed class FakeRadar : FakeDetector { public FakeRadar(object owner) : base(owner) { } }
 internal struct Warning { public object? emitter; public bool detected; public bool isTarget; }
 internal sealed class FakeAircraft
 {
+    public FakeDetector? radar;
     public event Action<Warning>? onRadarWarning;
     public int Subscribers => onRadarWarning?.GetInvocationList().Length ?? 0;
     public bool KnownRadarWarning() => false;
@@ -124,3 +149,9 @@ internal sealed class EqualObjects
     public override int GetHashCode() => 1;
 }
 namespace RDA { internal static class Log { internal static void Debug(string message) { } } }
+
+internal static class FakeManager
+{
+    internal static FakeAircraft? Current;
+    public static bool GetLocalAircraft(out FakeAircraft? aircraft) { aircraft = Current; return aircraft != null; }
+}
